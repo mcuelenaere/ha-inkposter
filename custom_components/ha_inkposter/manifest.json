@@ -1,19 +1,20 @@
 {
   "domain": "ha_inkposter",
   "name": "Inkposter",
-  "after_dependencies": ["bluetooth"],
+  "after_dependencies": ["bluetooth", "media_source"],
   "bluetooth": [
     {
       "connectable": true,
       "service_uuid": "706218ee-d3d6-46ad-8080-6eefbacf7dbc"
     }
   ],
-  "codeowners": [],
+  "codeowners": ["@mcuelenaere"],
   "config_flow": true,
   "dependencies": ["bluetooth", "bluetooth_adapters"],
   "documentation": "https://github.com/mcuelenaere/ha-inkposter",
   "integration_type": "device",
   "iot_class": "cloud_polling",
-  "requirements": ["Pillow", "bleak-retry-connector", "cryptography"],
+  "issue_tracker": "https://github.com/mcuelenaere/ha-inkposter/issues",
+  "requirements": ["bleak-retry-connector"],
   "version": "0.2.0"
 }
