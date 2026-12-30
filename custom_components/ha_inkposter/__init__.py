@@ -95,6 +95,7 @@ async def async_setup_entry(
 
     # Load cached data from disk first.
     await cloud_coordinator.async_load_cached_data()
+    await _async_load_cached_preview(hass, entry.entry_id, runtime_data)
 
     # Fetch initial data (non-fatal if device is offline).
     await cloud_coordinator.async_config_entry_first_refresh()
@@ -164,6 +165,47 @@ async def async_trigger_ble_fetch(
         _LOGGER.debug("BLE FETCH after upload failed (non-fatal)", exc_info=True)
 
 
+_PREVIEW_STORAGE_VERSION = 1
+_PREVIEW_STORAGE_PREFIX = f"{DOMAIN}.preview"
+
+
+async def _async_load_cached_preview(
+    hass: HomeAssistant, entry_id: str, rd: RuntimeData
+) -> None:
+    """Restore the last uploaded image preview from disk."""
+    import base64
+    from homeassistant.helpers.storage import Store
+
+    store: Store[dict[str, Any]] = Store(
+        hass, _PREVIEW_STORAGE_VERSION, f"{_PREVIEW_STORAGE_PREFIX}.{entry_id}"
+    )
+    saved = await store.async_load()
+    if saved and saved.get("preview_b64"):
+        try:
+            rd.last_image_item_id = saved.get("item_id")
+            rd.last_image_preview = base64.b64decode(saved["preview_b64"])
+        except Exception:
+            _LOGGER.debug("Failed to decode cached preview", exc_info=True)
+
+
+async def _async_save_cached_preview(
+    hass: HomeAssistant, entry_id: str, item_id: str | None, preview: bytes
+) -> None:
+    """Persist the last uploaded image preview to disk."""
+    import base64
+    from homeassistant.helpers.storage import Store
+
+    store: Store[dict[str, Any]] = Store(
+        hass, _PREVIEW_STORAGE_VERSION, f"{_PREVIEW_STORAGE_PREFIX}.{entry_id}"
+    )
+    await store.async_save(
+        {
+            "item_id": item_id,
+            "preview_b64": base64.b64encode(preview).decode("ascii"),
+        }
+    )
+
+
 def _make_preview_jpeg(image_bytes: bytes, max_dim: int = 800) -> bytes | None:
     """Build a right-side-up JPEG thumbnail for the HA media_player card."""
     try:
@@ -220,11 +262,19 @@ async def async_display_image(
         rotate=effective_rotate,
     )
 
-    # Cache a lightweight preview so the HA media_player card shows the artwork.
+    # Cache a lightweight preview so the HA media_player card shows the artwork
+    # immediately (and across restarts).
     preview = await hass.async_add_executor_job(_make_preview_jpeg, image_bytes)
     if preview is not None:
         rd.last_image_item_id = result.get("itemId")
         rd.last_image_preview = preview
+        hass.async_create_task(
+            _async_save_cached_preview(
+                hass, entry.entry_id, rd.last_image_item_id, preview
+            )
+        )
+        if rd.cloud_coordinator:
+            rd.cloud_coordinator.async_update_listeners()
 
     await async_trigger_ble_fetch(hass, entry)
     if rd.cloud_coordinator:

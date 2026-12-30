@@ -153,8 +153,9 @@ class InkposterMediaPlayer(
         """Return the current image ID shown on the frame."""
         rd = self.hass.data.get(DOMAIN, {}).get(self._entry.entry_id)
         item = self._current_displayed_item()
-        item_id = item.get("itemId") or (rd.last_image_item_id if rd else None)
-        return item_id
+        if rd and rd.last_image_item_id and not item.get("cardId"):
+            return rd.last_image_item_id
+        return item.get("itemId") or (rd.last_image_item_id if rd else None)
 
     @property
     def media_image_url(self) -> str | None:
