@@ -14,6 +14,6 @@
   "documentation": "https://github.com/mcuelenaere/ha-inkposter",
   "integration_type": "device",
   "iot_class": "cloud_polling",
-  "requirements": ["Pillow", "bleak-retry-connector"],
-  "version": "0.1.0"
+  "requirements": ["Pillow", "bleak-retry-connector", "cryptography"],
+  "version": "0.2.0"
 }

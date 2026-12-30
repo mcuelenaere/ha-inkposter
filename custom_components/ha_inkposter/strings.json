@@ -34,5 +34,16 @@
       "no_frames": "No frames found on your Inkposter account.",
       "not_supported": "This device is not supported."
     }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Inkposter Options",
+        "description": "Configure image processing options for this frame.",
+        "data": {
+          "rotate": "Image rotation (degrees clockwise)"
+        }
+      }
+    }
   }
 }

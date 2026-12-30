@@ -1,43 +1,59 @@
 """Media player entity for the Inkposter integration.
 
-Supports media_player.play_media to upload images to the Inkposter cloud,
-which then pushes them to the frame.
+Supports:
+- media_player.browse_media (HA Media Browser -> images)
+- media_player.play_media (media-source:// URIs, http(s) URLs, or local files)
+- Artwork preview via HA's media_player proxy (cached uploads & public cards)
 """
 
 from __future__ import annotations
 
 import logging
-from io import BytesIO
+import os
 from typing import Any
 
+from homeassistant.components import media_source
 from homeassistant.components.media_player import (
+    BrowseMedia,
+    MediaClass,
     MediaPlayerDeviceClass,
     MediaPlayerEntity,
     MediaPlayerEntityFeature,
     MediaPlayerState,
     MediaType,
 )
+from homeassistant.components.media_player.browse_media import (
+    async_process_play_media_url,
+)
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.core import HomeAssistant, callback
+from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.entity import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
+from . import async_display_image
 from .const import (
-    BLE_ACTION_FETCH,
-    CONF_BLE_ADDRESS,
     CONF_FRAME_MODEL,
     CONF_FRAME_NAME,
-    CONF_FRAME_RESOLUTION,
     CONF_FRAME_UUID,
     CONF_SERIAL_NUMBER,
-    CONF_SHARED_KEY,
     DOMAIN,
-    FRAME_RESOLUTIONS,
 )
 from .coordinator import InkposterCloudCoordinator
 
 _LOGGER = logging.getLogger(__name__)
+
+_CARD_THUMBNAIL_URL = "https://cdn.inkposter.com/thumbnails/item-card/{card_id}.jpg"
+
+
+def _images_only_filter(item: BrowseMedia) -> bool:
+    """Keep only image items when browsing media sources."""
+    media_type = getattr(item, "media_content_type", None)
+    if media_type == MediaType.IMAGE:
+        return True
+    return isinstance(media_type, str) and media_type.startswith("image/")
 
 
 async def async_setup_entry(
@@ -53,7 +69,6 @@ async def async_setup_entry(
     frame_name = entry.data.get(CONF_FRAME_NAME, "Inkposter")
     serial_number = entry.data.get(CONF_SERIAL_NUMBER, "")
     frame_model = entry.data.get(CONF_FRAME_MODEL, "")
-    frame_resolution = entry.data.get(CONF_FRAME_RESOLUTION, "")
 
     device_info = DeviceInfo(
         identifiers={(DOMAIN, frame_uuid)},
@@ -70,8 +85,6 @@ async def async_setup_entry(
                 device_info=device_info,
                 entry=entry,
                 frame_uuid=frame_uuid,
-                frame_model=frame_model,
-                frame_resolution=frame_resolution,
             )
         ],
         update_before_add=False,
@@ -86,8 +99,11 @@ class InkposterMediaPlayer(
     _attr_has_entity_name = True
     _attr_name = "Display"
     _attr_device_class = MediaPlayerDeviceClass.RECEIVER
-    _attr_supported_features = MediaPlayerEntityFeature.PLAY_MEDIA
+    _attr_supported_features = (
+        MediaPlayerEntityFeature.PLAY_MEDIA | MediaPlayerEntityFeature.BROWSE_MEDIA
+    )
     _attr_media_content_type = MediaType.IMAGE
+    _attr_media_image_remotely_accessible = False
     _attr_should_poll = False
 
     def __init__(
@@ -96,16 +112,13 @@ class InkposterMediaPlayer(
         device_info: DeviceInfo,
         entry: ConfigEntry,
         frame_uuid: str,
-        frame_model: str,
-        frame_resolution: str,
     ) -> None:
         super().__init__(coordinator)
         self._device_info = device_info
         self._entry = entry
         self._frame_uuid = frame_uuid
-        self._frame_model = frame_model
-        self._frame_resolution = frame_resolution
         self._attr_unique_id = f"{frame_uuid}_media_player"
+        self._card_thumb_cache: tuple[str, bytes] | None = None
 
     @property
     def device_info(self) -> DeviceInfo:
@@ -115,11 +128,105 @@ class InkposterMediaPlayer(
     def state(self) -> MediaPlayerState:
         if self.coordinator.data is None:
             return MediaPlayerState.OFF
-        return MediaPlayerState.IDLE
+        return MediaPlayerState.ON
 
     @property
     def available(self) -> bool:
         return self.coordinator.data is not None
+
+    def _current_displayed_item(self) -> dict[str, Any]:
+        """Return the currently displayed item metadata from coordinator data."""
+        if not self.coordinator.data:
+            return {}
+        frame_status = self.coordinator.data.get("frame_status") or {}
+        items = frame_status.get("displayedItems") or []
+        if items and isinstance(items[0], dict):
+            return items[0]
+        img_status = self.coordinator.data.get("image_status") or {}
+        item = img_status.get("item")
+        if isinstance(item, dict):
+            return item
+        return {}
+
+    @property
+    def media_title(self) -> str | None:
+        """Return the current image ID shown on the frame."""
+        rd = self.hass.data.get(DOMAIN, {}).get(self._entry.entry_id)
+        item = self._current_displayed_item()
+        if rd and rd.last_image_item_id and not item.get("cardId"):
+            return rd.last_image_item_id
+        return item.get("itemId") or (rd.last_image_item_id if rd else None)
+
+    @property
+    def media_image_url(self) -> str | None:
+        """Return an image identifier so HA requests artwork via async_get_media_image."""
+        rd = self.hass.data.get(DOMAIN, {}).get(self._entry.entry_id)
+        item = self._current_displayed_item()
+        card_id = item.get("cardId")
+        item_id = item.get("itemId")
+
+        if rd and rd.last_image_preview is not None:
+            if not item_id or item_id == rd.last_image_item_id or not card_id:
+                key = rd.last_image_item_id or item_id or "uploaded"
+                return f"inkposter://preview/{key}"
+
+        if card_id:
+            return _CARD_THUMBNAIL_URL.format(card_id=card_id)
+
+        return None
+
+    async def async_get_media_image(self) -> tuple[bytes | None, str | None]:
+        """Return preview image bytes for the HA media_player proxy."""
+        rd = self.hass.data.get(DOMAIN, {}).get(self._entry.entry_id)
+        item = self._current_displayed_item()
+        card_id = item.get("cardId")
+        item_id = item.get("itemId")
+
+        if rd and rd.last_image_preview is not None:
+            if not item_id or item_id == rd.last_image_item_id or not card_id:
+                return (rd.last_image_preview, "image/jpeg")
+
+        if card_id:
+            if self._card_thumb_cache and self._card_thumb_cache[0] == card_id:
+                return (self._card_thumb_cache[1], "image/jpeg")
+            url = _CARD_THUMBNAIL_URL.format(card_id=card_id)
+            session = async_get_clientsession(self.hass)
+            try:
+                async with session.get(url) as resp:
+                    if resp.status == 200:
+                        data = await resp.read()
+                        self._card_thumb_cache = (card_id, data)
+                        return (data, resp.content_type or "image/jpeg")
+            except Exception:
+                _LOGGER.debug("Failed to fetch card thumbnail %s", url, exc_info=True)
+
+        return (None, None)
+
+    async def async_browse_media(
+        self,
+        media_content_type: MediaType | str | None = None,
+        media_content_id: str | None = None,
+    ) -> BrowseMedia:
+        """Browse Home Assistant media sources for images to send to the frame."""
+        try:
+            if media_content_id is None:
+                return await media_source.async_browse_media(self.hass, None)
+            return await media_source.async_browse_media(
+                self.hass,
+                media_content_id,
+                content_filter=_images_only_filter,
+            )
+        except Exception as err:
+            _LOGGER.warning("Media browsing unavailable: %s", err)
+            return BrowseMedia(
+                title="Media",
+                media_class=MediaClass.DIRECTORY,
+                media_content_type="directory",
+                media_content_id="",
+                can_play=False,
+                can_expand=False,
+                children=[],
+            )
 
     async def async_play_media(
         self,
@@ -127,138 +234,62 @@ class InkposterMediaPlayer(
         media_id: str,
         **kwargs: Any,
     ) -> None:
-        """Upload an image to the Inkposter cloud for display on the frame.
+        """Convert and upload an image to the Inkposter cloud for display.
 
         media_id can be:
-        - A local file path (e.g. /media/local/photo.jpg)
-        - A URL (handled by downloading first)
+        - A Home Assistant media-source:// URI (from the Media Browser)
+        - A local file path (e.g. /media/photo.jpg or /media/local/photo.jpg)
+        - An http(s):// URL
         """
-        runtime_data = self.hass.data[DOMAIN][self._entry.entry_id]
-        api_client = runtime_data.api_client
+        if media_source.is_media_source_id(media_id):
+            play_item = await media_source.async_resolve_media(
+                self.hass, media_id, self.entity_id
+            )
+            media_id = async_process_play_media_url(self.hass, play_item.url)
+            _LOGGER.debug("Resolved media source to URL: %s", media_id)
 
         image_bytes = await self._async_load_image(media_id)
         if image_bytes is None:
-            _LOGGER.error("Could not load image from %s", media_id)
-            return
+            raise HomeAssistantError(f"Could not load image from {media_id}")
 
-        # Resize if we know the target resolution.
-        image_bytes = await self._async_resize_image(image_bytes)
-
-        _LOGGER.info(
-            "Uploading image (%d bytes) to Inkposter frame %s",
-            len(image_bytes),
-            self._frame_uuid,
+        extra = kwargs.get("extra") or {}
+        rotate = extra.get("rotate")
+        await async_display_image(
+            self.hass, self._entry, image_bytes, rotate=rotate
         )
-
-        await api_client.async_upload_and_poll(
-            self._frame_uuid, image_bytes, "image/jpeg"
-        )
-
-        # Send BLE FETCH to trigger immediate display on the device.
-        await self._async_trigger_ble_fetch()
-
-        # Refresh coordinator to pick up new status.
-        await self.coordinator.async_request_refresh()
-
-    async def _async_trigger_ble_fetch(self) -> None:
-        """Send BLE FETCH to the device to trigger immediate image pull."""
-        ble_address = self._entry.data.get(CONF_BLE_ADDRESS)
-        shared_key = self._entry.data.get(CONF_SHARED_KEY)
-        if not ble_address:
-            return
-        try:
-            from homeassistant.components import bluetooth
-            from .ble import async_send_command
-
-            ble_device = bluetooth.async_ble_device_from_address(
-                self.hass, ble_address, connectable=True
-            )
-            if ble_device is None:
-                _LOGGER.debug("BLE device %s not reachable for post-upload fetch", ble_address)
-                return
-            await async_send_command(
-                ble_device, action=BLE_ACTION_FETCH, skey_hex=shared_key
-            )
-        except Exception:
-            _LOGGER.debug("BLE FETCH after upload failed (non-fatal)", exc_info=True)
+        self.async_write_ha_state()
 
     async def _async_load_image(self, media_id: str) -> bytes | None:
         """Load image bytes from a file path or URL."""
-        import aiohttp
-
         if media_id.startswith(("http://", "https://")):
-            session = aiohttp.ClientSession()
-            try:
-                async with session.get(media_id) as resp:
-                    if resp.status == 200:
-                        return await resp.read()
-            finally:
-                await session.close()
+            session = async_get_clientsession(self.hass)
+            async with session.get(media_id) as resp:
+                if resp.status == 200:
+                    return await resp.read()
+                _LOGGER.error(
+                    "Failed to download image from %s: HTTP %s",
+                    media_id,
+                    resp.status,
+                )
             return None
 
-        # Try as a local file path.
-        try:
-            return await self.hass.async_add_executor_job(
-                self._read_file, media_id
-            )
-        except Exception as err:
-            _LOGGER.debug("Could not read file %s: %s", media_id, err)
-            return None
+        candidates = [media_id]
+        # Map HA media URL path "/media/local/..." to on-disk "/media/..."
+        if media_id.startswith("/media/local/"):
+            candidates.append("/media/" + media_id.removeprefix("/media/local/"))
+
+        for path in candidates:
+            if await self.hass.async_add_executor_job(os.path.exists, path):
+                try:
+                    return await self.hass.async_add_executor_job(
+                        self._read_file, path
+                    )
+                except Exception as err:
+                    _LOGGER.debug("Could not read file %s: %s", path, err)
+
+        return None
 
     @staticmethod
     def _read_file(path: str) -> bytes:
         with open(path, "rb") as f:
             return f.read()
-
-    async def _async_resize_image(self, image_bytes: bytes) -> bytes:
-        """Resize the image to the frame's resolution using Pillow."""
-        target = self._get_target_resolution()
-        if target is None:
-            return image_bytes
-
-        target_w, target_h = target
-
-        def _resize(data: bytes) -> bytes:
-            from PIL import Image
-
-            img = Image.open(BytesIO(data))
-            if img.mode not in ("RGB", "L"):
-                img = img.convert("RGB")
-
-            # Cover fit: resize so the image covers the target, then center-crop.
-            src_ratio = img.width / img.height
-            tgt_ratio = target_w / target_h
-
-            if src_ratio > tgt_ratio:
-                new_h = target_h
-                new_w = int(target_h * src_ratio)
-            else:
-                new_w = target_w
-                new_h = int(target_w / src_ratio)
-
-            img = img.resize((new_w, new_h), Image.LANCZOS)
-
-            # Center crop to exact target size.
-            left = (new_w - target_w) // 2
-            top = (new_h - target_h) // 2
-            img = img.crop((left, top, left + target_w, top + target_h))
-
-            buf = BytesIO()
-            img.save(buf, format="JPEG", quality=95)
-            return buf.getvalue()
-
-        return await self.hass.async_add_executor_job(_resize, image_bytes)
-
-    def _get_target_resolution(self) -> tuple[int, int] | None:
-        """Get the target resolution for this frame."""
-        # Try from the frame_model constant map first.
-        if self._frame_model in FRAME_RESOLUTIONS:
-            return FRAME_RESOLUTIONS[self._frame_model]
-        # Try parsing the resolution string (e.g. "2560x1440").
-        if self._frame_resolution and "x" in self._frame_resolution:
-            parts = self._frame_resolution.split("x")
-            try:
-                return (int(parts[0]), int(parts[1]))
-            except (ValueError, IndexError):
-                pass
-        return None

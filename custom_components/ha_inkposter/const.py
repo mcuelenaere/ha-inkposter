@@ -89,20 +89,43 @@ STATUS_FLAG_LAUNCHER_CMD_READY = 0x00020000
 STATUS_FLAG_DATETIME_SYNCED = 0x00040000
 
 # ---------------------------------------------------------------------------
-# Frame models and resolutions
+# Frame models, aliases, and resolutions
 # ---------------------------------------------------------------------------
 
 FRAME_RESOLUTIONS: dict[str, tuple[int, int]] = {
     "Frame_13_3": (1200, 1600),
     "Frame_28_5": (2160, 3060),
     "Frame_31_5": (2560, 1440),
+    "Frame_40_5": (3060, 4320),
 }
 
-# Model alias mapping (cloud API modelAlias -> our model key)
+# Model alias mapping (cloud API modelAlias -> our canonical model key)
 MODEL_ALIAS_MAP: dict[str, str] = {
     "spectra_13_3": "Frame_13_3",
+    "1331": "Frame_13_3",
     "sharp_28_5": "Frame_28_5",
+    "2851": "Frame_28_5",
     "spectra_31_5": "Frame_31_5",
+    "3151": "Frame_31_5",
+    "sharp_40_5": "Frame_40_5",
+    "4050": "Frame_40_5",
+    "4051": "Frame_40_5",
+}
+
+# Reverse mapping (canonical model key -> default cloud API modelAlias)
+MODEL_TO_ALIAS: dict[str, str] = {
+    "Frame_13_3": "spectra_13_3",
+    "Frame_28_5": "sharp_28_5",
+    "Frame_31_5": "spectra_31_5",
+    "Frame_40_5": "sharp_40_5",
+}
+
+# Default native orientation per canonical model
+MODEL_DEFAULT_ORIENTATION: dict[str, str] = {
+    "Frame_13_3": "portrait",
+    "Frame_28_5": "portrait",
+    "Frame_31_5": "landscape",
+    "Frame_40_5": "portrait",
 }
 
 # BLE model string mapping
@@ -113,7 +136,30 @@ BLE_MODEL_MAP: dict[str, str] = {
     "Frame_28_5": "Frame_28_5",
     "W3150": "Frame_31_5",
     "Frame_31_5": "Frame_31_5",
+    "W4050": "Frame_40_5",
+    "Frame_40_5": "Frame_40_5",
 }
+
+# ---------------------------------------------------------------------------
+# Client-side NTX image conversion (reverse-engineered from InkPoster 2.3.29)
+# ---------------------------------------------------------------------------
+
+# First 128 bytes of the LZMA1-alone stream are encrypted with AES-128-CBC.
+NTX_AES_KEY = b"Netronix.Inc\x16\x08@\x80"
+NTX_AES_IV = bytes.fromhex("6e6f1f3ac2d174fac64390b682316208")
+NTX_ENCRYPT_LEN = 128
+NTX_LZMA_DICT_SIZE = 4096
+
+# Official E Ink Spectra 6 measured RGB palette (from EinkRenderer blob):
+# Black, White, Yellow, Red, Green, Blue
+SPECTRA6_PALETTE_RGB: tuple[tuple[int, int, int], ...] = (
+    (0, 0, 8),        # 0: Black
+    (239, 255, 255),  # 1: White
+    (255, 215, 0),    # 2: Yellow
+    (134, 0, 0),      # 3: Red
+    (20, 93, 20),     # 4: Green
+    (0, 28, 138),     # 5: Blue
+)
 
 # ---------------------------------------------------------------------------
 # Cloud API actions (POST /api/v1/frame/actions)
@@ -131,7 +177,10 @@ CONF_PASSWORD = "password"
 CONF_FRAME_UUID = "frame_uuid"
 CONF_FRAME_NAME = "frame_name"
 CONF_FRAME_MODEL = "frame_model"
+CONF_MODEL_ALIAS = "model_alias"
 CONF_FRAME_RESOLUTION = "frame_resolution"
+CONF_ORIENTATION = "orientation"
+CONF_ROTATE = "rotate"
 CONF_SERIAL_NUMBER = "serial_number"
 CONF_SHARED_KEY = "shared_key"
 CONF_SHARED_KEY_SEQ = "shared_key_sequence"
