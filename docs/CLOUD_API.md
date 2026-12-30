@@ -285,13 +285,75 @@ Response (201):
 
 ### Image upload and display
 
-#### POST /api/v1/item/convert
+> **Protocol change (December 2026):** As of ~17 December 2026, server-side
+> conversion (`POST /api/v1/item/convert` and `POST /api/v1/item/is-converted`)
+> returns **`410 Gone`** (`"This feature is no longer supported. Please update
+> the InkPoster app to the latest version."`). Image conversion now happens
+> client-side in the app, producing a `.ntx` file uploaded to
+> `POST /api/v1/item/upload-converted`.
 
-Upload an image for conversion. Uses multipart form data.
+#### GET /api/v1/models/{modelAlias}/epaper-converter-profile
+
+Returns the color adjustment and dithering profile for a frame model
+(`spectra_13_3`, `sharp_28_5`, `spectra_31_5`, `1331`, `2851`, `3151`, `4050`, `4051`).
+
+Response (200):
+
+```json
+{
+  "dithering": 6,
+  "adjustments": {
+    "hue": 357,
+    "saturation": 10,
+    "brightness": -2,
+    "contrast": 5,
+    "gamma": 0.8
+  },
+  "useForPrivateImage": true
+}
+```
+
+Dithering enum values:
+- `0`: none
+- `1`: Floyd-Steinberg
+- `2`: Floyd-Steinberg (serpentine)
+- `3`: Jarvis-Judice-Ninke
+- `4`: Jarvis-Judice-Ninke (serpentine)
+- `5`: Stucki
+- `6`: Stucki (serpentine)
+
+#### Client-side `.ntx` binary format
+
+Reverse-engineered from InkPoster iOS/iPadOS v2.3.29 (`epaper_converter.c` / Netronix encoder):
+
+1. Resize/crop the image to the panel's native dimensions:
+   - `spectra_13_3` / `1331`: `1200x1600` (2 tiles of `600x1600`, `flip=false`)
+   - `sharp_28_5` / `2851`: `2160x3060` (1 tile of `2160x3060`, `flip=true`)
+   - `spectra_31_5` / `3151`: `2560x1440` → row-pair interleaved to `5120x720` (8 tiles of `800x720` with active widths `[800, 800, 800, 160, 800, 800, 800, 160]`, `flip=false`)
+   - `sharp_40_5` / `4050` / `4051`: `3060x4320` (1 tile of `3060x4320`, `flip=true`)
+2. Apply color adjustments and dither to the 6-color Spectra 6 palette:
+   - Black `(0, 0, 8)` → nibble `0x0`
+   - White `(239, 255, 255)` → nibble `0x1` (`0x7` on 40.5")
+   - Yellow `(255, 215, 0)` → nibble `0x2`
+   - Red `(134, 0, 0)` → nibble `0x3` (`0x4` on 40.5")
+   - Green `(20, 93, 20)` → nibble `0x6` (`0x3` on 40.5")
+   - Blue `(0, 28, 138)` → nibble `0x5` (`0x1` on 40.5")
+3. For `spectra_31_5`, interleave pairs of rows horizontally (`5120x720`): even row `2*ry` at even columns, odd row `2*ry+1` at odd columns.
+4. Pack 2 pixels per byte (high nibble first, low nibble second) into the tile buffer (initialized to `0xFF` so partial tiles pad with `0xFF`).
+5. Compress with **LZMA1 alone** (`preset=6, dict_size=4096, lc=3, lp=0, pb=2`, props byte `0x5d`) and write the 64-bit little-endian uncompressed size at bytes `[5..13]`.
+6. Encrypt **only the first 128 bytes** in-place with **AES-128-CBC** (no padding):
+   - Key: `4e6574726f6e69782e496e6316084080` (`b"Netronix.Inc\x16\x08@\x80"`)
+   - IV: `6e6f1f3ac2d174fac64390b682316208`
+
+#### POST /api/v1/item/upload-converted
+
+Upload a client-converted `.ntx` image. Uses multipart form data.
 
 Form fields:
-- `frames[]`: frame UUID (text field)
-- `file`: image file (binary, content-type: image/jpeg)
+- `file`: `.ntx` binary (`filename="converted_image.ntx"`, `Content-Type: application/octet-stream`)
+- `modelAlias`: frame model alias, e.g. `spectra_31_5` (`Content-Type: text/plain`)
+- `orientation`: `landscape` or `portrait` (`Content-Type: text/plain`)
+- `itemId`: client-generated UUID (`Content-Type: text/plain`)
 
 Extra headers:
 ```
@@ -299,33 +361,13 @@ Upload-Draft-Interop-Version: 6
 Upload-Complete: ?1
 ```
 
-**Important**: The image MUST be at the exact frame resolution (e.g. 2560x1440 for the 31.5" frame).
-The API rejects images at non-standard resolutions with "Model not detected by image resolution".
-
-Response:
+Response (200):
 
 ```json
-{"queueId": "1cf6cd50-9f22-4aad-9221-0e3dffa7549d"}
+{"itemId": "24c850dc-6199-4d03-b868-357aebd9b8a8"}
 ```
 
-#### POST /api/v1/item/is-converted
-
-Poll for conversion status.
-
-Request body:
-
-```json
-{"queueId": "<queue-id-from-convert>"}
-```
-
-Response:
-
-```json
-{"status": "converted", "message": "userimage.jpg has been converted", "item": "c017a2af-fac1-4dca-94cd-f30d655f77df"}
-```
-
-Statuses: `pending`, `converted`, `failed`.
-The `item` field contains the converted item UUID (used in the next step).
+This endpoint is synchronous — no conversion polling is required.
 
 #### POST /api/v1/item/show-on-frame
 
@@ -337,20 +379,22 @@ Source: `FramesApi.smali` `@POST("item/show-on-frame")`, `ShowImagesOnFramesPro.
 {"frames": ["<frame-uuid>"], "items": ["<item-uuid>"]}
 ```
 
+Response (201): `ok`
+
 This is the critical step that actually causes the image to be displayed.
-Without this call, the image is uploaded and converted but never assigned to the frame.
+Without this call, the image is uploaded but never assigned to the frame.
 
 ### Complete image display flow
 
-1. Resize image to the frame's exact resolution (e.g. 2560x1440)
-2. `POST /item/convert` — upload the resized image
-3. `POST /item/is-converted` — poll until `status` is `converted`
-4. `POST /item/show-on-frame` — assign the converted item to the frame
+1. Fetch converter profile via `GET /models/{modelAlias}/epaper-converter-profile` (cached)
+2. Resize/rotate, adjust colors, dither to 6-color palette, pack tiles, LZMA1-compress, and AES-128-CBC encrypt header → `converted_image.ntx`
+3. `POST /item/upload-converted` — upload the `.ntx` payload → returns `itemId`
+4. `POST /item/show-on-frame` — assign `itemId` to the frame
 5. (Optional) Send BLE FETCH command (action=42) to trigger immediate display
 
 ## iOS client
 
-The iOS app (`InkposterApp Version:1.5.3 OS:iPadOS-26.2`) uses:
+The iOS app (`InkposterApp Version:2.3.29 OS:iPadOS-27.3 (iPad)`) uses:
 
 - `x-client-id: ios` / `x-header-clientid: ios`
 - A different (unknown) signing secret

@@ -14,6 +14,7 @@ import voluptuous as vol
 from homeassistant import config_entries
 from homeassistant.components import bluetooth
 from homeassistant.config_entries import ConfigFlowResult
+from homeassistant.core import callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import selector
 
@@ -27,7 +28,10 @@ from .const import (
     CONF_FRAME_NAME,
     CONF_FRAME_RESOLUTION,
     CONF_FRAME_UUID,
+    CONF_MODEL_ALIAS,
+    CONF_ORIENTATION,
     CONF_PASSWORD,
+    CONF_ROTATE,
     CONF_SERIAL_NUMBER,
     CONF_SHARED_KEY,
     CONF_SHARED_KEY_SEQ,
@@ -36,6 +40,7 @@ from .const import (
     ERROR_INVALID_AUTH,
     ERROR_UNKNOWN,
     MODEL_ALIAS_MAP,
+    MODEL_DEFAULT_ORIENTATION,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -250,6 +255,14 @@ class InkposterConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         self._ble_address = discovery_info.address
         return await self.async_step_user()
 
+    @staticmethod
+    @callback
+    def async_get_options_flow(
+        config_entry: config_entries.ConfigEntry,
+    ) -> InkposterOptionsFlow:
+        """Return the options flow handler."""
+        return InkposterOptionsFlow(config_entry)
+
     # ------------------------------------------------------------------
     # Create the config entry
     # ------------------------------------------------------------------
@@ -260,6 +273,9 @@ class InkposterConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         model_alias = frame.get("modelAlias", "")
         frame_model = MODEL_ALIAS_MAP.get(model_alias, model_alias)
         resolution = frame.get("displayResolution", "")
+        orientation = frame.get("orientation") or MODEL_DEFAULT_ORIENTATION.get(
+            frame_model, "landscape"
+        )
 
         data = {
             CONF_EMAIL: self._email,
@@ -267,7 +283,9 @@ class InkposterConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             CONF_FRAME_UUID: frame["id"],
             CONF_FRAME_NAME: frame.get("frameName", "Inkposter"),
             CONF_FRAME_MODEL: frame_model,
+            CONF_MODEL_ALIAS: model_alias,
             CONF_FRAME_RESOLUTION: resolution,
+            CONF_ORIENTATION: orientation,
             CONF_SERIAL_NUMBER: frame.get("serialNumber", ""),
             CONF_SHARED_KEY: frame.get("sharedKey", ""),
             CONF_SHARED_KEY_SEQ: frame.get("sharedKeySequence", ""),
@@ -279,6 +297,48 @@ class InkposterConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         title = frame.get("frameName", "Inkposter")
 
         return self.async_create_entry(title=title, data=data)
+
+
+class InkposterOptionsFlow(config_entries.OptionsFlow):
+    """Handle options for an Inkposter frame (e.g. image rotation)."""
+
+    def __init__(self, config_entry: config_entries.ConfigEntry) -> None:
+        self._config_entry = config_entry
+
+    async def async_step_init(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Manage frame options."""
+        if user_input is not None:
+            return self.async_create_entry(
+                title="",
+                data={CONF_ROTATE: int(user_input[CONF_ROTATE])},
+            )
+
+        current_rotate = str(
+            self._config_entry.options.get(
+                CONF_ROTATE,
+                self._config_entry.data.get(CONF_ROTATE, 0),
+            )
+        )
+        schema = vol.Schema(
+            {
+                vol.Required(
+                    CONF_ROTATE, default=current_rotate
+                ): selector.SelectSelector(
+                    selector.SelectSelectorConfig(
+                        options=[
+                            selector.SelectOptionDict(value="0", label="0°"),
+                            selector.SelectOptionDict(value="90", label="90°"),
+                            selector.SelectOptionDict(value="180", label="180°"),
+                            selector.SelectOptionDict(value="270", label="270°"),
+                        ],
+                        mode=selector.SelectSelectorMode.DROPDOWN,
+                    )
+                )
+            }
+        )
+        return self.async_show_form(step_id="init", data_schema=schema)
 
 
 class CannotConnect(HomeAssistantError):

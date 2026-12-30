@@ -1,8 +1,8 @@
 upload_image_url:
   name: Upload Image from URL
   description: >
-    Download an image from a URL, resize it to the frame's resolution,
-    upload it to the Inkposter cloud, and wait for conversion to complete.
+    Download an image from a URL, resize/dither/encode it locally to .ntx,
+    upload it to the Inkposter cloud, and display it on the frame.
   target:
     entity:
       domain: media_player
@@ -16,11 +16,23 @@ upload_image_url:
       selector:
         text:
           type: url
+    rotate:
+      name: Rotation
+      description: Optional clockwise rotation in degrees (overrides frame option)
+      required: false
+      selector:
+        select:
+          options:
+            - "0"
+            - "90"
+            - "180"
+            - "270"
 
 upload_image_data:
   name: Upload Image Data (Base64)
   description: >
-    Upload a base64-encoded image to the Inkposter cloud for display on the frame.
+    Convert base64-encoded image bytes to .ntx, upload to the Inkposter cloud,
+    and display on the frame.
   target:
     entity:
       domain: media_player
@@ -34,6 +46,17 @@ upload_image_data:
         text:
           type: text
           multiline: true
+    rotate:
+      name: Rotation
+      description: Optional clockwise rotation in degrees (overrides frame option)
+      required: false
+      selector:
+        select:
+          options:
+            - "0"
+            - "90"
+            - "180"
+            - "270"
 
 fetch:
   name: Fetch Image (BLE)

@@ -1,7 +1,9 @@
 """Cloud API client for the Inkposter integration.
 
 Handles authentication (login + token refresh with HMAC-SHA256 signing),
-frame listing, status polling, image upload/conversion, and frame actions.
+frame listing, status polling, converter profile fetching, client-side NTX
+image conversion + upload (/item/upload-converted), display assignment
+(/item/show-on-frame), and frame actions.
 """
 
 from __future__ import annotations
@@ -24,9 +26,13 @@ from .const import (
     CLIENT_SECRET,
     DEFAULT_HEADERS,
     DOMAIN,
-    POLL_INTERVAL_SECS,
-    POLL_TIMEOUT_SECS,
     REFRESH_BUFFER_SECS,
+)
+from .ntx import (
+    DEFAULT_PROFILES,
+    ConverterProfile,
+    convert_image_to_ntx,
+    resolve_panel_spec,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -34,10 +40,33 @@ _LOGGER = logging.getLogger(__name__)
 STORAGE_VERSION = 1
 STORAGE_KEY_PREFIX = f"{DOMAIN}.api_tokens"
 
-CONVERT_EXTRA_HEADERS = {
+UPLOAD_EXTRA_HEADERS = {
     "Upload-Draft-Interop-Version": "6",
     "Upload-Complete": "?1",
 }
+
+
+class InkposterApiError(RuntimeError):
+    """Error returned by the Inkposter cloud API."""
+
+    def __init__(self, status: int, message: str, body: str = "") -> None:
+        self.status = status
+        self.body = body
+        detail = f"{status} {message}"
+        if body:
+            detail = f"{detail} - {body}"
+        super().__init__(detail)
+
+
+async def _raise_for_status(resp: Any) -> None:
+    """Raise InkposterApiError including the response body on HTTP errors."""
+    if resp.status < 400:
+        return
+    try:
+        body = await resp.text()
+    except Exception:
+        body = ""
+    raise InkposterApiError(resp.status, resp.reason or "Error", body.strip())
 
 
 def _compute_signature(timestamp: int) -> str:
@@ -79,6 +108,7 @@ class InkposterApiClient:
         self._store: Store[dict[str, Any]] = Store(
             hass, STORAGE_VERSION, f"{STORAGE_KEY_PREFIX}.{entry_id}"
         )
+        self._converter_profiles: dict[str, ConverterProfile] = {}
 
     # ------------------------------------------------------------------
     # Token persistence
@@ -142,14 +172,14 @@ class InkposterApiClient:
 
         _LOGGER.debug("Inkposter: logging in as %s", self._email)
         resp = await session.post(url, params=params, json=body, headers=headers)
-        resp.raise_for_status()
+        await _raise_for_status(resp)
         data = await resp.json()
         self._apply_auth_response(data)
         _LOGGER.debug("Inkposter: login successful (expires_at=%s)", self._expires_at)
         return data
 
     async def _async_refresh(self) -> None:
-        """Refresh the access token using the refresh token."""
+        """Refresh the access token."""
         session = async_get_clientsession(self._hass)
         url = f"{API_BASE}/auth/refresh-token"
         headers = {
@@ -162,7 +192,7 @@ class InkposterApiClient:
 
         _LOGGER.debug("Inkposter: refreshing access token")
         resp = await session.post(url, json=body, headers=headers)
-        resp.raise_for_status()
+        await _raise_for_status(resp)
         data = await resp.json()
         self._apply_auth_response(data)
         _LOGGER.debug("Inkposter: token refreshed (expires_at=%s)", self._expires_at)
@@ -186,7 +216,6 @@ class InkposterApiClient:
                 if await self._load_persisted_tokens():
                     if not self._is_token_expiring_soon():
                         return
-                    # Token loaded but expiring soon -- try refresh.
                     try:
                         await self._async_refresh()
                         return
@@ -207,6 +236,14 @@ class InkposterApiClient:
 
             # Last resort: fresh login.
             await self.async_login()
+
+    async def _async_refresh_or_login(self) -> None:
+        """Refresh token under lock, falling back to a fresh login."""
+        async with self._refresh_lock:
+            try:
+                await self._async_refresh()
+            except Exception:
+                await self.async_login()
 
     async def _async_request(
         self,
@@ -231,30 +268,52 @@ class InkposterApiClient:
 
         if resp.status == 401:
             _LOGGER.debug("Got 401 from %s, refreshing token", path)
-            async with self._refresh_lock:
-                try:
-                    await self._async_refresh()
-                except Exception:
-                    await self.async_login()
+            await self._async_refresh_or_login()
             req_headers = self._auth_headers(headers)
             resp = await session.request(
                 method, url, json=json, data=data, headers=req_headers, params=params
             )
 
-        resp.raise_for_status()
+        await _raise_for_status(resp)
 
         if resp.content_type and "json" in resp.content_type:
             return await resp.json()
         return await resp.read()
 
     # ------------------------------------------------------------------
-    # Frames
+    # Frames & models
     # ------------------------------------------------------------------
 
     async def async_get_frames(self) -> list[dict[str, Any]]:
         """Get the list of user frames from the cloud API."""
         data = await self._async_request("GET", "/user/frames", params={"limit": "100"})
         return data.get("frames", [])
+
+    async def async_get_converter_profile(
+        self, model_alias: str
+    ) -> ConverterProfile:
+        """Fetch and cache GET /models/{model_alias}/epaper-converter-profile."""
+        if model_alias in self._converter_profiles:
+            return self._converter_profiles[model_alias]
+
+        try:
+            payload = await self._async_request(
+                "GET", f"/models/{model_alias}/epaper-converter-profile"
+            )
+            profile = ConverterProfile.from_api(payload)
+            self._converter_profiles[model_alias] = profile
+            return profile
+        except Exception as err:
+            _LOGGER.debug(
+                "Could not fetch converter profile for %s (%s), using defaults",
+                model_alias,
+                err,
+            )
+            try:
+                panel = resolve_panel_spec(model_alias)
+                return DEFAULT_PROFILES.get(panel.canonical_model, ConverterProfile())
+            except ValueError:
+                return ConverterProfile()
 
     # ------------------------------------------------------------------
     # Status endpoints
@@ -292,92 +351,66 @@ class InkposterApiClient:
         )
 
     # ------------------------------------------------------------------
-    # Image upload + conversion
+    # Image upload (client-side NTX conversion) + display
     # ------------------------------------------------------------------
 
-    async def async_upload_convert(
+    async def async_upload_converted(
         self,
-        frame_uuid: str,
-        image_bytes: bytes,
-        media_type: str = "image/jpeg",
-        filename: str = "userimage.jpg",
+        ntx_bytes: bytes,
+        model_alias: str,
+        orientation: str = "landscape",
+        item_id: str | None = None,
     ) -> dict[str, Any]:
-        """Upload an image for conversion (POST /item/convert).
+        """Upload a pre-converted .ntx image (POST /item/upload-converted).
 
-        Returns {"queueId": "..."}.
+        Returns {"itemId": "<server-assigned-uuid>"}.
         """
         import aiohttp
 
-        form = aiohttp.FormData()
-        form.add_field("frames[]", frame_uuid)
-        form.add_field(
-            "file",
-            image_bytes,
-            filename=filename,
-            content_type=media_type,
-        )
+        client_item_id = item_id or str(uuid.uuid4()).upper()
+
+        def _build_form() -> aiohttp.FormData:
+            form = aiohttp.FormData()
+            form.add_field(
+                "file",
+                ntx_bytes,
+                filename="converted_image.ntx",
+                content_type="application/octet-stream",
+            )
+            form.add_field("modelAlias", model_alias, content_type="text/plain")
+            form.add_field("orientation", orientation, content_type="text/plain")
+            form.add_field("itemId", client_item_id, content_type="text/plain")
+            return form
 
         await self.async_ensure_token()
         session = async_get_clientsession(self._hass)
-        url = f"{API_BASE}/item/convert"
-        headers = self._auth_headers(CONVERT_EXTRA_HEADERS)
+        url = f"{API_BASE}/item/upload-converted"
+        headers = self._auth_headers(UPLOAD_EXTRA_HEADERS)
 
         _LOGGER.debug(
-            "Inkposter: uploading image (%d bytes, %s) to /item/convert",
-            len(image_bytes),
-            media_type,
+            "Inkposter: uploading converted NTX (%d bytes, modelAlias=%s, orientation=%s)",
+            len(ntx_bytes),
+            model_alias,
+            orientation,
         )
 
-        resp = await session.post(url, data=form, headers=headers)
+        resp = await session.post(url, data=_build_form(), headers=headers)
 
         if resp.status == 401:
-            async with self._refresh_lock:
-                try:
-                    await self._async_refresh()
-                except Exception:
-                    await self.async_login()
-            headers = self._auth_headers(CONVERT_EXTRA_HEADERS)
-            resp = await session.post(url, data=form, headers=headers)
+            _LOGGER.debug("Got 401 from /item/upload-converted, refreshing token")
+            await self._async_refresh_or_login()
+            headers = self._auth_headers(UPLOAD_EXTRA_HEADERS)
+            resp = await session.post(url, data=_build_form(), headers=headers)
 
-        resp.raise_for_status()
+        await _raise_for_status(resp)
         return await resp.json()
-
-    async def async_poll_is_converted(
-        self, queue_id: str
-    ) -> dict[str, Any]:
-        """Poll /item/is-converted until done or timeout.
-
-        Returns the final response: {"status": "...", "message": "...", "item": "..."}.
-        """
-        url_path = "/item/is-converted"
-        start = time.monotonic()
-        attempts = 0
-        last_response: dict[str, Any] = {}
-
-        while time.monotonic() - start < POLL_TIMEOUT_SECS:
-            attempts += 1
-            last_response = await self._async_request(
-                "POST",
-                url_path,
-                json={"queueId": queue_id},
-                headers={"Content-Type": "application/json"},
-            )
-            status = last_response.get("status", "")
-            _LOGGER.debug(
-                "Inkposter: poll attempt %d -- status=%s", attempts, status
-            )
-            if status != "pending":
-                break
-            await asyncio.sleep(POLL_INTERVAL_SECS)
-
-        return last_response
 
     async def async_show_image_on_frame(
         self, frame_uuid: str, item_id: str
     ) -> None:
         """Tell the cloud to display a converted item on a frame.
 
-        POST /item/show-on-frame  (confirmed from APK smali: FramesApi @POST("item/show-on-frame"))
+        POST /item/show-on-frame
         Body: {"frames": ["<frame-uuid>"], "items": ["<item-uuid>"]}
         """
         _LOGGER.debug(
@@ -390,25 +423,42 @@ class InkposterApiClient:
             headers={"Content-Type": "application/json"},
         )
 
-    async def async_upload_and_poll(
+    async def async_upload_and_show(
         self,
         frame_uuid: str,
         image_bytes: bytes,
-        media_type: str = "image/jpeg",
+        *,
+        model_alias: str,
+        orientation: str | None = None,
+        rotate: int = 0,
     ) -> dict[str, Any]:
-        """Upload image, poll until conversion completes, then show on frame."""
-        convert_resp = await self.async_upload_convert(
-            frame_uuid, image_bytes, media_type
+        """Convert image to .ntx, upload to /item/upload-converted, and show on frame."""
+        panel = resolve_panel_spec(model_alias)
+        resolved_orientation = orientation or panel.default_orientation
+        profile = await self.async_get_converter_profile(model_alias)
+
+        ntx_bytes = await self._hass.async_add_executor_job(
+            lambda: convert_image_to_ntx(
+                image_bytes,
+                model_alias,
+                rotate=rotate,
+                profile=profile,
+            )
         )
-        queue_id = convert_resp.get("queueId", "")
-        if not queue_id:
-            return convert_resp
 
-        poll_resp = await self.async_poll_is_converted(queue_id)
+        upload_resp = await self.async_upload_converted(
+            ntx_bytes,
+            model_alias=model_alias,
+            orientation=resolved_orientation,
+        )
 
-        # Tell the cloud to push the converted image to the frame.
-        item_id = poll_resp.get("item")
+        item_id = upload_resp.get("itemId")
         if item_id:
             await self.async_show_image_on_frame(frame_uuid, item_id)
 
-        return poll_resp
+        return {
+            "itemId": item_id,
+            "ntxSize": len(ntx_bytes),
+            "modelAlias": model_alias,
+            "orientation": resolved_orientation,
+        }
