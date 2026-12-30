@@ -45,6 +45,8 @@ class RuntimeData:
     cloud_coordinator: Any = None
     ble_coordinator: Any = None
     device_info: dict[str, Any] | None = None
+    last_image_item_id: str | None = None
+    last_image_preview: bytes | None = None
 
 
 async def async_setup(hass: HomeAssistant, config: dict) -> bool:
@@ -162,6 +164,25 @@ async def async_trigger_ble_fetch(
         _LOGGER.debug("BLE FETCH after upload failed (non-fatal)", exc_info=True)
 
 
+def _make_preview_jpeg(image_bytes: bytes, max_dim: int = 800) -> bytes | None:
+    """Build a right-side-up JPEG thumbnail for the HA media_player card."""
+    try:
+        from io import BytesIO
+        from PIL import Image, ImageOps
+
+        img = Image.open(BytesIO(image_bytes))
+        img = ImageOps.exif_transpose(img)
+        if img.mode != "RGB":
+            img = img.convert("RGB")
+        img.thumbnail((max_dim, max_dim), Image.LANCZOS)
+        buf = BytesIO()
+        img.save(buf, format="JPEG", quality=85)
+        return buf.getvalue()
+    except Exception:
+        _LOGGER.debug("Failed to generate preview JPEG", exc_info=True)
+        return None
+
+
 async def async_display_image(
     hass: HomeAssistant,
     entry: ConfigEntry,
@@ -198,6 +219,12 @@ async def async_display_image(
         orientation=orientation,
         rotate=effective_rotate,
     )
+
+    # Cache a lightweight preview so the HA media_player card shows the artwork.
+    preview = await hass.async_add_executor_job(_make_preview_jpeg, image_bytes)
+    if preview is not None:
+        rd.last_image_item_id = result.get("itemId")
+        rd.last_image_preview = preview
 
     await async_trigger_ble_fetch(hass, entry)
     if rd.cloud_coordinator:
