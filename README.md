@@ -1,3 +1,11 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="custom_components/ha_inkposter/brand/dark_logo@2x.png">
+    <source media="(prefers-color-scheme: light)" srcset="custom_components/ha_inkposter/brand/logo@2x.png">
+    <img alt="Inkposter" src="custom_components/ha_inkposter/brand/logo@2x.png" width="320">
+  </picture>
+</p>
+
 # ha-inkposter
 
 Home Assistant custom integration for [Inkposter](https://inkposter.com) Spectra 6 / e-ink art frames.
