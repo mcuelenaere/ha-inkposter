@@ -20,9 +20,8 @@ from homeassistant.helpers.storage import Store
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
 from .api_client import InkposterApiClient
-from .ble import BleStatusDecoded, async_read_status, decode_status, parse_status_flags
+from .ble import BleStatusDecoded, async_read_status
 from .const import (
-    BLE_STATUS_LEN,
     CLOUD_POLL_INTERVAL_SECS,
     DOMAIN,
 )

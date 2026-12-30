@@ -15,7 +15,6 @@ from homeassistant import config_entries
 from homeassistant.components import bluetooth
 from homeassistant.config_entries import ConfigFlowResult
 from homeassistant.core import callback
-from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import selector
 
 from .api_client import InkposterApiClient
@@ -261,7 +260,7 @@ class InkposterConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         config_entry: config_entries.ConfigEntry,
     ) -> InkposterOptionsFlow:
         """Return the options flow handler."""
-        return InkposterOptionsFlow(config_entry)
+        return InkposterOptionsFlow()
 
     # ------------------------------------------------------------------
     # Create the config entry
@@ -302,9 +301,6 @@ class InkposterConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 class InkposterOptionsFlow(config_entries.OptionsFlow):
     """Handle options for an Inkposter frame (e.g. image rotation)."""
 
-    def __init__(self, config_entry: config_entries.ConfigEntry) -> None:
-        self._config_entry = config_entry
-
     async def async_step_init(
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
@@ -316,9 +312,9 @@ class InkposterOptionsFlow(config_entries.OptionsFlow):
             )
 
         current_rotate = str(
-            self._config_entry.options.get(
+            self.config_entry.options.get(
                 CONF_ROTATE,
-                self._config_entry.data.get(CONF_ROTATE, 0),
+                self.config_entry.data.get(CONF_ROTATE, 0),
             )
         )
         schema = vol.Schema(
@@ -339,11 +335,3 @@ class InkposterOptionsFlow(config_entries.OptionsFlow):
             }
         )
         return self.async_show_form(step_id="init", data_schema=schema)
-
-
-class CannotConnect(HomeAssistantError):
-    """Error to indicate we cannot connect."""
-
-
-class InvalidAuth(HomeAssistantError):
-    """Error to indicate invalid authentication."""

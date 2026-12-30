@@ -26,10 +26,6 @@ DEFAULT_HEADERS: dict[str, str] = {
 # Token refresh buffer (refresh 1 hour before expiry)
 REFRESH_BUFFER_SECS = 60 * 60
 
-# Conversion polling
-POLL_INTERVAL_SECS = 2
-POLL_TIMEOUT_SECS = 120
-
 # Cloud coordinator polling interval
 CLOUD_POLL_INTERVAL_SECS = 300  # 5 minutes
 
